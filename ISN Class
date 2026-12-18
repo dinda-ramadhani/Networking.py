@@ -1,0 +1,625 @@
+"""
+REAL network control: devices that use this PC as their Wi-Fi proxy are
+identified (IP + MAC), checked against a MAC registration list, filtered by
+website, and bandwidth-shaped. Only Python built-in libraries are used.
+
+Run:  python app_real.py      Dashboard: http://localhost:8000
+Proxy for other devices: <this PC IP>:8888
+"""
+import collections, json, os, re, select, socket, subprocess, threading, time, urllib.request, webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+
+UI_PORT, PROXY_PORT, SPEED_PORT = 8000, 8888, 8889
+CATS = {"Class": 4, "Video": 3, "Download": 3}          # weights for Dynamic mode
+LOCK = threading.RLock()
+S = {"mode": "off", "capacity": 10.0, "mac_enforce": False, "filter_on": True, "allow": set(),
+     "block": {"judi-online.com": "gambling", "situs-virus.net": "malware", "tiruan-bank.xyz": "fraud"}}
+DEV, EVENTS, HIST = {}, collections.deque(maxlen=60), collections.deque(maxlen=60)
+SCAN = {"running": False, "msg": ""}
+LOCAL = []
+
+
+# ---------------- helpers ----------------
+def normmac(m):
+    p = re.split(r"[-:]", m.strip())
+    return "-".join(x.zfill(2) for x in p).upper() if len(p) == 6 else m.strip().upper()
+
+
+def local_ips():
+    ips = set()
+    try:
+        for r in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(r[4][0])
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return sorted(i for i in ips if not i.startswith(("127.", "169.254.")))
+
+
+def is_local(ip):
+    return ip.startswith("127.") or ip in LOCAL
+
+
+def event(ip, text):
+    EVENTS.appendleft((time.strftime("%H:%M:%S"), ip, text))
+
+
+ARP_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)\)?\s+(?:at\s+)?([0-9a-fA-F]{1,2}(?:[-:][0-9a-fA-F]{1,2}){5})")
+
+
+def read_arp():
+    try:
+        out = subprocess.check_output(["arp", "-a"], text=True, errors="ignore", timeout=5,
+                                      stderr=subprocess.DEVNULL)
+    except Exception:
+        return {}
+    res = {}
+    for ip, mac in ARP_RE.findall(out):
+        mac = normmac(mac)
+        if mac == "FF-FF-FF-FF-FF-FF" or mac.startswith("01-00-5E") or ip.startswith(("224.", "239.", "255.")) or ip.endswith(".255"):
+            continue
+        res[ip] = mac
+    return res
+
+
+def resolve_name(d):
+    try:
+        d["name"] = socket.gethostbyaddr(d["ip"])[0]
+    except Exception:
+        pass
+
+
+def get_dev(ip):
+    with LOCK:
+        d = DEV.get(ip)
+        if not d:
+            d = DEV[ip] = {"ip": ip, "mac": None, "name": "", "cat": "Class" if is_local(ip) else "Download",
+                           "bytes": 0, "prev": 0, "speed": 0.0, "last": 0.0, "proxy": False,
+                           "denied": 0, "blocked": 0, "tokens": 0.0, "tt": time.time(), "sites": {}, "test": None}
+            threading.Thread(target=resolve_name, args=(d,), daemon=True).start()
+        return d
+
+
+def refresh_macs():
+    for ip, mac in read_arp().items():
+        if ip in LOCAL:
+            continue
+        get_dev(ip)["mac"] = mac
+
+
+def ping_once(ip):
+    cmd = ["ping", "-n", "1", "-w", "300", ip] if os.name == "nt" else ["ping", "-c", "1", "-W", "1", ip]
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except Exception:
+        pass
+
+
+def do_scan():
+    if SCAN["running"]:
+        return
+
+    def run():
+        global LOCAL
+        SCAN["running"], SCAN["msg"] = True, "Scanning..."
+        try:
+            LOCAL = local_ips()
+            targets = []
+            for ip in LOCAL:
+                p = ip.rsplit(".", 1)[0]
+                targets += [p + "." + str(i) for i in range(1, 255) if p + "." + str(i) not in LOCAL]
+            with ThreadPoolExecutor(64) as ex:
+                list(ex.map(ping_once, targets))
+            refresh_macs()
+            SCAN["msg"] = "Done. %d device(s) with MAC found." % len([d for d in DEV.values() if d["mac"]])
+        finally:
+            SCAN["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------------- traffic engineering (token bucket) ----------------
+def limit_bps(d):
+    if S["mode"] == "off":
+        return None
+    cap = S["capacity"] * 125000.0
+    now = time.time()
+    act = [x for x in DEV.values() if x["proxy"] and now - x["last"] < 15]
+    if d not in act:
+        act.append(d)
+    if S["mode"] == "fixed":
+        return cap / len(act)
+    tot = sum(CATS.get(x["cat"], 3) for x in act)
+    return cap * CATS.get(d["cat"], 3) / tot
+
+
+def throttle(d, n):
+    d["bytes"] += n
+    with LOCK:
+        r = limit_bps(d)
+        if not r:
+            return
+        now = time.time()
+        burst = max(r * 0.25, 16384)
+        d["tokens"] = min(d["tokens"] + (now - d["tt"]) * r, burst) - n
+        d["tt"] = now
+        wait = -d["tokens"] / r if d["tokens"] < 0 else 0
+    if wait > 0:
+        time.sleep(min(wait, 2))
+
+
+def sampler():
+    tick = 0
+    while True:
+        time.sleep(1)
+        tick += 1
+        total = 0.0
+        with LOCK:
+            for d in DEV.values():
+                d["speed"] = (d["bytes"] - d["prev"]) * 8 / 1e6
+                d["prev"] = d["bytes"]
+                total += d["speed"]
+            HIST.append(round(total, 2))
+        if tick % 5 == 0:
+            refresh_macs()
+
+
+# ---------------- proxy (real enforcement) ----------------
+def check(d, host):
+    local = is_local(d["ip"])
+    if S["mac_enforce"] and not local:
+        if not d["mac"]:
+            refresh_macs()
+        if not d["mac"] or d["mac"] not in S["allow"]:
+            d["denied"] += 1
+            event(d["ip"], "DENIED unregistered device (MAC %s)" % (d["mac"] or "unknown"))
+            return False, "DENIED: this device is not registered (MAC %s)" % (d["mac"] or "unknown")
+    if S["filter_on"]:
+        h = host.lower().rstrip(".")
+        for dom, cat in S["block"].items():
+            if h == dom or h.endswith("." + dom):
+                d["blocked"] += 1
+                event(d["ip"], "BLOCKED %s (%s)" % (h, cat))
+                return False, "BLOCKED: %s is on the blocked list (%s)" % (dom, cat)
+    return True, ""
+
+
+def reply(conn, code, text):
+    body = ("<html><body style='font-family:sans-serif'><h2>%s</h2></body></html>" % text).encode()
+    conn.sendall(("HTTP/1.1 %s\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: %d\r\n\r\n"
+                  % (code, len(body))).encode() + body)
+
+
+def pipe(a, b, d, site=None):
+    socks = [a, b]
+    while True:
+        r, _, x = select.select(socks, [], socks, 60)
+        if x or not r:
+            return
+        for s in r:
+            data = s.recv(16384)
+            if not data:
+                return
+            if s is b:
+                throttle(d, len(data))
+            else:
+                d["bytes"] += len(data)
+            if site is not None:
+                site["b"] += len(data)
+            (b if s is a else a).sendall(data)
+
+
+def note_site(d, host):
+    h = host.lower().rstrip(".")
+    with LOCK:
+        x = d["sites"].get(h)
+        if not x:
+            if len(d["sites"]) >= 300:
+                d["sites"].pop(min(d["sites"], key=lambda k: d["sites"][k]["t"]))
+            x = d["sites"][h] = {"n": 0, "b": 0, "t": 0.0, "st": "ok"}
+        x["n"] += 1
+        x["t"] = time.time()
+        return x
+
+
+def handle(conn, addr):
+    up = None
+    try:
+        conn.settimeout(15)
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            c = conn.recv(4096)
+            if not c:
+                return
+            buf += c
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        lines = head.decode("latin1").split("\r\n")
+        method, target, ver = (lines[0].split(" ") + ["", ""])[:3]
+        d = get_dev(addr[0])
+        d["proxy"], d["last"] = True, time.time()
+        if method == "CONNECT":
+            host, _, port = target.rpartition(":")
+            port = int(port or 443)
+        else:
+            u = urlsplit(target)
+            if not u.hostname:
+                return reply(conn, "400 Bad Request", "This is the proxy. Dashboard: http://localhost:%d" % UI_PORT)
+            host, port = u.hostname, u.port or 80
+            path = (u.path or "/") + ("?" + u.query if u.query else "")
+        site = note_site(d, host)
+        ok, why = check(d, host)
+        if not ok:
+            site["st"] = why.split(":")[0].lower()
+            return reply(conn, "403 Forbidden", why)
+        site["st"] = "ok"
+        to_speed = host.lower() == "speed.test"
+        up = socket.create_connection(("127.0.0.1", SPEED_PORT) if to_speed else (host, port), timeout=10)
+        if method == "CONNECT":
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            first = rest
+        else:
+            hdrs = [l for l in lines[1:] if l and not l.lower().startswith(("proxy-connection", "connection", "x-client-ip"))]
+            if to_speed:
+                hdrs.append("X-Client-IP: " + d["ip"])
+            first = ("%s %s %s\r\n" % (method, path, ver) + "\r\n".join(hdrs) +
+                     "\r\nConnection: close\r\n\r\n").encode("latin1") + rest
+        if first:
+            up.sendall(first)
+        conn.settimeout(None)
+        up.settimeout(None)
+        pipe(conn, up, d, site)
+    except Exception:
+        pass
+    finally:
+        for s in (conn, up):
+            try:
+                if s:
+                    s.close()
+            except Exception:
+                pass
+
+
+def proxy_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", PROXY_PORT))
+    srv.listen(200)
+    while True:
+        c, a = srv.accept()
+        threading.Thread(target=handle, args=(c, a), daemon=True).start()
+
+
+# ---------------- dashboard API ----------------
+def state():
+    now = time.time()
+    with LOCK:
+        devs = []
+        for d in sorted(DEV.values(), key=lambda x: (not is_local(x["ip"]), x["ip"])):
+            lim = limit_bps(d)
+            local = is_local(d["ip"])
+            devs.append({"ip": d["ip"], "mac": d["mac"], "name": d["name"], "cat": d["cat"], "local": local,
+                         "speed": round(d["speed"], 2), "limit": round(lim * 8 / 1e6, 2) if lim else None,
+                         "mb": round(d["bytes"] / 1e6, 2), "proxy": d["proxy"] and now - d["last"] < 30,
+                         "registered": local or (d["mac"] in S["allow"]), "denied": d["denied"], "blocked": d["blocked"],
+                         "test": d["test"],
+                         "sites": [[h, x["n"], round(x["b"] / 1e6, 2), int(now - x["t"]), x["st"]]
+                                   for h, x in sorted(d["sites"].items(), key=lambda kv: -kv[1]["t"])[:25]]})
+        return {"mode": S["mode"], "capacity": S["capacity"], "mac_enforce": S["mac_enforce"],
+                "filter_on": S["filter_on"], "allow": sorted(S["allow"]), "block": S["block"],
+                "devices": devs, "hist": list(HIST), "events": list(EVENTS), "scan": SCAN["msg"],
+                "proxies": [ip + ":" + str(PROXY_PORT) for ip in LOCAL] or ["(connect to a network first)"]}
+
+
+CF = "speed.cloudflare.com"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # never go through our own proxy
+
+
+def internet_test():
+    """Real internet test of THIS PC: ping, jitter, download (4 connections), upload (4 connections)."""
+    t = []
+    for _ in range(6):
+        try:
+            st = time.time()
+            socket.create_connection((CF, 443), timeout=3).close()
+            t.append((time.time() - st) * 1000)
+        except Exception:
+            pass
+    if not t:
+        return {"ok": False, "error": "no internet connection"}
+    jit = sum(abs(t[i] - t[i - 1]) for i in range(1, len(t))) / max(1, len(t) - 1)
+    lk, tot = threading.Lock(), {"d": 0, "u": 0}
+
+    def dl(end):
+        try:
+            with OPENER.open("https://%s/__down?bytes=100000000" % CF, timeout=10) as r:
+                while time.time() < end:
+                    c = r.read(65536)
+                    if not c:
+                        break
+                    with lk:
+                        tot["d"] += len(c)
+        except Exception:
+            pass
+
+    def ul(end):
+        blob = b"0" * 500000
+        while time.time() < end:
+            try:
+                OPENER.open(urllib.request.Request("https://%s/__up" % CF, data=blob, method="POST"), timeout=10).read()
+                with lk:
+                    tot["u"] += len(blob)
+            except Exception:
+                return
+
+    res = {}
+    for key, fn in (("d", dl), ("u", ul)):
+        t0 = time.time()
+        ths = [threading.Thread(target=fn, args=(t0 + 6,)) for _ in range(4)]
+        for x in ths:
+            x.start()
+        for x in ths:
+            x.join()
+        res[key] = round(tot[key] * 8 / (time.time() - t0) / 1e6, 1)
+    return {"ok": True, "ping": round(sum(t) / len(t), 1), "jitter": round(jit, 1), "down": res["d"], "up": res["u"]}
+
+
+def apply(o):
+    with LOCK:
+        if "mode" in o and o["mode"] in ("off", "fixed", "dynamic"):
+            S["mode"] = o["mode"]
+        if "capacity" in o:
+            S["capacity"] = max(0.5, float(o["capacity"]))
+        if "mac_enforce" in o:
+            S["mac_enforce"] = bool(o["mac_enforce"])
+        if "filter_on" in o:
+            S["filter_on"] = bool(o["filter_on"])
+        if "cat" in o and o["cat"]["cat"] in CATS:
+            get_dev(o["cat"]["ip"])["cat"] = o["cat"]["cat"]
+        if "allow" in o:
+            S["allow"].add(normmac(o["allow"]))
+        if "disallow" in o:
+            S["allow"].discard(normmac(o["disallow"]))
+        if "block_add" in o and o["block_add"]["d"].strip():
+            S["block"][o["block_add"]["d"].strip().lower()] = o["block_add"]["c"].strip() or "blocked"
+        if "block_del" in o:
+            S["block"].pop(o["block_del"], None)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, ctype="application/json"):
+        b = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        try:
+            if self.path == "/":
+                return self.send(PAGE, "text/html")
+            if self.path == "/api/state":
+                return self.send(json.dumps(state()))
+            if self.path == "/api/scan":
+                do_scan()
+                return self.send('{"ok":true}')
+            if self.path == "/api/speed":
+                return self.send(json.dumps(internet_test()))
+        except Exception as e:
+            return self.send(json.dumps({"ok": False, "error": str(e)}))
+        self.send("not found", "text/plain")
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            apply(json.loads(self.rfile.read(n) or b"{}"))
+            self.send('{"ok":true}')
+        except Exception as e:
+            self.send(json.dumps({"ok": False, "error": str(e)}))
+
+
+SPEED_PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Speed Test</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1520;color:#e8eef7;margin:0;padding:24px;text-align:center}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:420px;margin:20px auto}.c{background:#182131;border-radius:12px;padding:14px}
+.c b{display:block;font-size:1.8rem}button{background:#2563eb;color:#fff;border:0;padding:14px 34px;border-radius:30px;font-size:1.1rem}button:disabled{opacity:.5}</style></head><body>
+<h2>Speed Test</h2><p id="st">Press Start</p><button id="go" onclick="run()">Start</button>
+<div class="g"><div class="c">Ping<b id="p">-</b>ms</div><div class="c">Jitter<b id="j">-</b>ms</div><div class="c">Download<b id="d">-</b>Mbps</div><div class="c">Upload<b id="u">-</b>Mbps</div></div>
+<script>
+var $=function(i){return document.getElementById(i)};
+async function down(){var t0=performance.now(),bytes=0,ac=new AbortController();setTimeout(function(){ac.abort()},6000);
+async function w(){try{while(!ac.signal.aborted){var r=await fetch("/down?mb=10&r="+Math.random(),{signal:ac.signal,cache:"no-store"});var rd=r.body.getReader();for(;;){var x=await rd.read();if(x.done)break;bytes+=x.value.length}}}catch(e){}}
+await Promise.all([w(),w(),w()]);return bytes*8/((performance.now()-t0)/1000)/1e6}
+async function up(){var t0=performance.now(),bytes=0,end=t0+5000,blob=new Blob([new Uint8Array(250000)]);
+async function w(){while(performance.now()<end){try{await fetch("/up",{method:"POST",body:blob});bytes+=250000}catch(e){return}}}
+await Promise.all([w(),w(),w()]);return bytes*8/((performance.now()-t0)/1000)/1e6}
+async function run(){$("go").disabled=true;var R={},t=[],i;$("st").textContent="Testing ping...";
+for(i=0;i<10;i++){var a=performance.now();await fetch("/ping?r="+Math.random(),{cache:"no-store"}).then(function(r){return r.text()});t.push(performance.now()-a)}
+R.ping=t.reduce(function(a,b){return a+b})/t.length;R.jitter=0;for(i=1;i<t.length;i++)R.jitter+=Math.abs(t[i]-t[i-1]);R.jitter/=t.length-1;
+$("p").textContent=R.ping.toFixed(0);$("j").textContent=R.jitter.toFixed(0);
+$("st").textContent="Testing download (6 s)...";R.down=await down();$("d").textContent=R.down.toFixed(2);
+$("st").textContent="Testing upload (5 s)...";R.up=await up();$("u").textContent=R.up.toFixed(2);
+await fetch("/result",{method:"POST",body:JSON.stringify(R)});$("st").textContent="Done. The result is also shown on the dashboard.";$("go").disabled=false}
+</script></body></html>"""
+
+
+class SP(BaseHTTPRequestHandler):
+    """Speed test server. Devices open http://speed.test (through the proxy) or http://<PC IP>:8889."""
+
+    def log_message(self, *a):
+        pass
+
+    def who(self):
+        c = self.client_address[0]
+        return self.headers.get("X-Client-IP", c) if is_local(c) else c
+
+    def out(self, body, ctype):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            p = urlsplit(self.path)
+            if p.path == "/ping":
+                return self.out(b"ok", "text/plain")
+            if p.path == "/down":
+                mb = min(50, max(1, int(parse_qs(p.query).get("mb", ["10"])[0])))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(mb * 1048576))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                chunk = b"\0" * 65536
+                for _ in range(mb * 16):
+                    self.wfile.write(chunk)
+                return
+            self.out(SPEED_PAGE.encode(), "text/html")
+        except Exception:
+            pass
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if self.path.startswith("/up"):
+                while n > 0:
+                    c = self.rfile.read(min(65536, n))
+                    if not c:
+                        break
+                    n -= len(c)
+                return self.out(b"ok", "text/plain")
+            if self.path.startswith("/result"):
+                r = json.loads(self.rfile.read(n) or b"{}")
+                d = get_dev(self.who())
+                d["test"] = {k: round(float(r.get(k, 0)), 1) for k in ("ping", "jitter", "down", "up")}
+                d["test"]["at"] = time.strftime("%H:%M:%S")
+                return self.out(b"ok", "text/plain")
+        except Exception:
+            pass
+
+
+PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Real Network Control</title>
+<style>
+:root{--bg:#f6f8fb;--card:#fff;--tx:#18212f;--mu:#5d6b80;--ac:#2563eb;--ok:#15803d;--no:#b91c1c;--bd:#dbe2ec}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1520;--card:#182131;--tx:#e8eef7;--mu:#97a6bd;--ac:#6ea0ff;--ok:#4ade80;--no:#f87171;--bd:#2a364a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,"Segoe UI",sans-serif}
+.w{max-width:980px;margin:auto;padding:0 16px 40px}h1{font-size:1.3rem;margin:18px 0 10px}
+nav{display:flex;gap:6px;margin-bottom:12px}nav button{flex:1;border:1px solid var(--bd);background:var(--card);color:var(--tx);padding:10px;border-radius:10px;cursor:pointer;font:inherit}
+nav button.on,.seg button.on{background:var(--ac);color:#fff;border-color:var(--ac)}.tab{display:none}.tab.on{display:block}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin:10px 0}h3{margin:0 0 8px;font-size:1rem}
+.mu{color:var(--mu);font-size:.85rem}input,select{padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--tx);font:inherit}
+.f{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.f input{flex:1;min-width:90px}
+button.b{background:var(--ac);color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font:inherit;white-space:nowrap}
+button.x{background:transparent;color:var(--ac);border:1px solid var(--bd);border-radius:8px;cursor:pointer;padding:3px 10px;font:inherit}
+.seg{display:flex;gap:6px}.seg button{flex:1;border:1px solid var(--bd);background:var(--card);color:var(--tx);padding:8px;border-radius:8px;cursor:pointer;font:inherit}
+table{width:100%;border-collapse:collapse}td,th{padding:7px 6px;text-align:left;font-size:.85rem;border-bottom:1px solid var(--bd)}
+.ok{color:var(--ok);font-weight:700}.no{color:var(--no);font-weight:700}.sw{display:flex;align-items:center;gap:8px;font-weight:600}
+.bar{position:relative;height:12px;border-radius:6px;background:var(--bg);margin:4px 0 8px}.bar i{display:block;height:100%;border-radius:6px;background:var(--ac)}
+.bar u{position:absolute;top:-3px;width:3px;height:18px;background:var(--tx);border-radius:2px}
+.big{font-size:2rem;font-weight:700}.row{display:flex;justify-content:space-between;gap:8px;padding:5px 8px;margin:3px 0;border-radius:8px;background:var(--bg);font-family:ui-monospace,Consolas,monospace;font-size:.82rem;word-break:break-all}
+.scroll{overflow-x:auto}
+</style></head><body><div class="w"><h1>Real Network Control</h1><nav id="nav"></nav>
+
+<section class="tab" id="t0">
+<div class="card"><h3>Connect a device</h3><ol class="mu" style="margin:0;padding-left:20px">
+<li>Turn on Windows Mobile Hotspot (or use the same Wi-Fi as this PC).</li>
+<li>On the other device: Wi-Fi settings, Proxy, Manual. Host: <b id="hostIps"></b> Port: <b>8888</b></li>
+<li>Press Scan network. Devices appear below. Browsing through the proxy shows traffic.</li></ol>
+<div class="f" style="margin-top:10px"><button class="b" onclick="scan()">Scan network</button><span class="mu" id="scanSt"></span></div></div>
+<div class="card"><label class="sw"><input type="checkbox" id="macOn" onchange="post({mac_enforce:this.checked})"> Enforce MAC registration</label>
+<p class="mu" style="margin:4px 0 0">When ON, only registered devices can use the internet through this proxy. This PC is always allowed.</p></div>
+<div class="card scroll"><h3>Devices on the network</h3><table><thead><tr><th>Device</th><th>MAC address</th><th>Status</th><th>Proxy</th><th>Action</th></tr></thead><tbody id="devT"></tbody></table></div></section>
+
+<section class="tab" id="t1">
+<div class="card"><h3>Policy</h3><div class="seg" id="modes"></div>
+<p class="mu" id="modeTxt"></p>
+<div class="f"><span class="mu">Shared capacity (Mbps)</span><input id="cap" type="number" step="0.5" style="max-width:110px" onchange="post({capacity:this.value})"><button class="b" onclick="doSpeed()">Test internet (this PC)</button></div>
+<p class="mu" id="spOut">Measures ping, download and upload of this PC (about 15 seconds) and sets the capacity to the download speed.</p></div>
+<div class="card"><h3>Speed test for a device</h3><p class="mu">On the device (proxy ON) open <b>http://speed.test</b>. Without proxy, open <b id="spUrl"></b>. The result appears under that device below. Download goes through the proxy, so the policy changes the result.</p></div>
+<div class="card"><div class="f"><span class="big" id="tot">0.00</span><span class="mu">Mbps now (all devices through proxy)</span></div>
+<svg id="spark" viewBox="0 0 300 60" style="width:100%;height:70px"></svg></div>
+<div class="card"><h3>Per-device speed (black tick = limit)</h3><div id="bars"></div></div></section>
+
+<section class="tab" id="t2">
+<div class="card"><label class="sw"><input type="checkbox" id="fOn" onchange="post({filter_on:this.checked})"> Content filter enabled</label>
+<p class="mu" style="margin:4px 0 0">Blocks these websites (and subdomains) for devices that use the proxy, including HTTPS.</p></div>
+<div class="card"><h3>Blocked sites</h3><div class="f"><input id="bD" placeholder="domain"><input id="bC" placeholder="category"><button class="b" onclick="addBl()">Add</button></div><div id="blL"></div></div>
+<div class="card"><h3>Live events</h3><div id="evL"></div></div></section>
+
+<section class="tab" id="t3"><div class="card"><h3>What each device is opening</h3>
+<p class="mu">Shows website names seen by the proxy. It does not show page content, passwords or messages. Use it only with the device owner's permission.</p></div><div id="actL"></div></section>
+</div>
+<script>
+var $=function(i){return document.getElementById(i)},ST=null,sig={};
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function post(o){return fetch("/api/set",{method:"POST",body:JSON.stringify(o)}).then(tick)}
+function scan(){fetch("/api/scan");$("scanSt").textContent="Scanning...";setTimeout(tick,500)}
+["1. Devices & MAC","2. Traffic","3. Content","4. Activity"].forEach(function(n,i){var b=document.createElement("button");b.textContent=n;b.onclick=function(){sw(i)};$("nav").appendChild(b)});
+function sw(i){document.querySelectorAll(".tab").forEach(function(t,k){t.classList.toggle("on",k==i)});document.querySelectorAll("nav button").forEach(function(b,k){b.classList.toggle("on",k==i)})}
+var MODES=[["off","Off","No limits"],["fixed","Fixed cap","Same ceiling for all"],["dynamic","Dynamic","Class 4 : Video 3 : Download 3"]];
+$("modes").innerHTML=MODES.map(function(m){return '<button id="m_'+m[0]+'" onclick="post({mode:\''+m[0]+'\'})"><b>'+m[1]+'</b><br><small>'+m[2]+'</small></button>'}).join("");
+function doSpeed(){$("spOut").textContent="Measuring... about 15 seconds";fetch("/api/speed").then(function(r){return r.json()}).then(function(d){
+if(d.ok){$("spOut").textContent="Ping "+d.ping+" ms, jitter "+d.jitter+" ms, download "+d.down+" Mbps, upload "+d.up+" Mbps";if(d.down>0)post({capacity:d.down})}else $("spOut").textContent="Failed: "+(d.error||"no internet")})}
+function addBl(){post({block_add:{d:$("bD").value,c:$("bC").value}});$("bD").value="";$("bC").value=""}
+function tick(){return fetch("/api/state").then(function(r){return r.json()}).then(function(s){ST=s;render()}).catch(function(){})}
+function render(){var s=ST;
+$("hostIps").textContent=s.proxies.join("  or  ");$("spUrl").textContent=s.proxies.map(function(p){return "http://"+p.split(":")[0]+":8889"}).join(" or ");$("scanSt").textContent=s.scan;
+$("macOn").checked=s.mac_enforce;$("fOn").checked=s.filter_on;
+MODES.forEach(function(m){$("m_"+m[0]).classList.toggle("on",s.mode==m[0])});
+$("modeTxt").textContent={off:"Every device runs at the network's real speed.",fixed:"Shared capacity is split equally among active devices.",dynamic:"Capacity is shared by category weight: Class 4, Video 3, Download 3."}[s.mode];
+if(document.activeElement!==$("cap"))$("cap").value=s.capacity;
+/* devices */
+var g=JSON.stringify(s.devices.map(function(d){return[d.ip,d.mac,d.name,d.registered,d.proxy,d.denied,d.blocked]})+s.mac_enforce);
+if(g!=sig.d){sig.d=g;$("devT").innerHTML=s.devices.map(function(d){
+var st=d.local?'<span class="ok">THIS PC</span>':d.registered?'<span class="ok">REGISTERED</span>':'<span class="no">UNKNOWN</span>';
+var act=d.local||!d.mac?"":d.registered?'<button class="x" onclick="post({disallow:\''+d.mac+'\'})">Unregister</button>':'<button class="b" onclick="post({allow:\''+d.mac+'\'})">Register</button>';
+return '<tr><td>'+esc(d.name||"-")+'<br><span class="mu">'+esc(d.ip)+'</span></td><td>'+esc(d.mac||(d.local?"(this PC)":"unknown"))+'</td><td>'+st+'</td><td>'+(d.proxy?'<span class="ok">active</span>':'<span class="mu">no</span>')+(d.denied?'<br><span class="no">denied '+d.denied+'</span>':'')+'</td><td>'+act+'</td></tr>'}).join("")||'<tr><td colspan="5" class="mu">No devices yet. Press Scan network.</td></tr>'}
+/* traffic */
+var g2=JSON.stringify(s.devices.map(function(d){return[d.ip,d.cat]}));
+if(g2!=sig.t){sig.t=g2;$("bars").innerHTML=s.devices.map(function(d){var id=d.ip.replace(/\./g,"_");
+return '<div><div class="f"><b>'+esc(d.name||d.ip)+'</b><span class="mu">'+esc(d.ip)+'</span><select onchange="post({cat:{ip:\''+d.ip+'\',cat:this.value}})">'+Object.keys({Class:1,Video:1,Download:1}).map(function(c){return '<option'+(c==d.cat?" selected":"")+'>'+c+'</option>'}).join("")+'</select><span id="sp_'+id+'" style="margin-left:auto"></span></div><div class="mu" id="ts_'+id+'"></div><div class="bar"><i id="b_'+id+'"></i><u id="u_'+id+'"></u></div></div>'}).join("")||'<p class="mu">No devices yet.</p>'}
+s.devices.forEach(function(d){var id=d.ip.replace(/\./g,"_"),den=Math.max(s.capacity,d.speed,d.limit||0)||1;
+if($("sp_"+id)){$("sp_"+id).textContent=d.speed.toFixed(2)+" Mbps"+(d.limit?" / limit "+d.limit.toFixed(2):"")+"  ("+d.mb+" MB)";
+$("ts_"+id).textContent=d.test?("Last speed test ("+d.test.at+"): down "+d.test.down+" / up "+d.test.up+" Mbps, ping "+d.test.ping+" ms"):"No speed test yet";$("b_"+id).style.width=Math.min(100,d.speed/den*100)+"%";$("u_"+id).style.display=d.limit?"block":"none";if(d.limit)$("u_"+id).style.left=Math.min(99,d.limit/den*100)+"%"}});
+var h=s.hist,tot=h.length?h[h.length-1]:0;$("tot").textContent=tot.toFixed(2);
+var mx=Math.max(s.capacity,Math.max.apply(null,h.concat([0.1]))),pts=h.map(function(v,i){return(i*300/59)+","+(58-v/mx*54)}).join(" "),cy=58-s.capacity/mx*54;
+$("spark").innerHTML='<line x1="0" x2="300" y1="'+cy+'" y2="'+cy+'" stroke="currentColor" stroke-dasharray="4" opacity=".4"/><polyline fill="none" stroke="#2563eb" stroke-width="2" points="'+pts+'"/>';
+/* content */
+var g3=JSON.stringify(s.block);if(g3!=sig.b){sig.b=g3;$("blL").innerHTML=Object.keys(s.block).map(function(k){return '<div class="row"><span>'+esc(k)+' ('+esc(s.block[k])+')</span><button class="x" onclick="post({block_del:\''+esc(k)+'\'})">remove</button></div>'}).join("")}
+$("evL").innerHTML=s.events.map(function(e){return '<div class="row"><span>'+e[0]+'  '+esc(e[1])+'</span><span class="no">'+esc(e[2])+'</span></div>'}).join("")||'<p class="mu">No events yet.</p>';
+$("actL").innerHTML=s.devices.map(function(d){var now=d.sites.filter(function(x){return x[3]<=8&&x[4]=="ok"})[0];
+var rows=d.sites.map(function(x){return '<tr><td>'+esc(x[0])+'</td><td class="'+(x[4]=="ok"?"ok":"no")+'">'+x[4].toUpperCase()+'</td><td>'+x[1]+'</td><td>'+x[2]+' MB</td><td>'+(x[3]<60?x[3]+"s ago":Math.floor(x[3]/60)+"m ago")+'</td></tr>'}).join("");
+return '<div class="card scroll"><h3>'+esc(d.name||d.ip)+' <span class="mu">'+esc(d.ip)+'</span></h3><p>'+(now?'Now browsing: <b>'+esc(now[0])+'</b>':'<span class="mu">Idle</span>')+'</p>'+(rows?'<table><thead><tr><th>Website</th><th>Status</th><th>Connections</th><th>Data</th><th>Last seen</th></tr></thead><tbody>'+rows+'</tbody></table>':'<p class="mu">No traffic through the proxy yet.</p>')+'</div>'}).join("")||'<p class="mu">No devices yet.</p>'}
+sw(0);tick();setInterval(tick,1000);
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    LOCAL = local_ips()
+    threading.Thread(target=proxy_server, daemon=True).start()
+    threading.Thread(target=sampler, daemon=True).start()
+    threading.Thread(target=lambda: ThreadingHTTPServer(("0.0.0.0", SPEED_PORT), SP).serve_forever(), daemon=True).start()
+    do_scan()
+    print("Dashboard : http://localhost:%d" % UI_PORT)
+    print("Proxy for other devices: " + "  or  ".join("%s:%d" % (i, PROXY_PORT) for i in LOCAL))
+    print("Speed test page for devices: http://speed.test (proxy ON) or http://<PC IP>:%d" % SPEED_PORT)
+    print("If Windows Firewall asks, allow Python on PRIVATE networks. Press Ctrl+C to stop.")
+    try:
+        webbrowser.open("http://localhost:%d" % UI_PORT)
+    except Exception:
+        pass
+    ThreadingHTTPServer(("127.0.0.1", UI_PORT), H).serve_forever()
